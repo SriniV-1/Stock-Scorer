@@ -1,287 +1,205 @@
-"""
-Backtesting framework to validate scoring system.
+"""Offline replay of archived peer fundamentals against later prices."""
 
-Goal: Test if our scores predict future returns.
-
-Process:
-1. Score stocks at time T
-2. Measure returns from T to T+N months
-3. Analyze correlation between scores and returns
-4. Identify which categories are most predictive
-"""
+from datetime import datetime, timezone
+from math import isfinite
+from typing import Iterable, Mapping, Optional
 
 import pandas as pd
-import numpy as np
-from typing import Dict, List
-from datetime import datetime, timedelta
-import logging
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from src.scoring.engine import StockScoringEngine
-from src.data.api_client import YahooFinanceClient
+from src.utils.config import CATEGORY_WEIGHTS
+from src.utils.models import StockMetrics
 
-logger = logging.getLogger(__name__)
+
+class ArchivedMetrics(StockMetrics):
+    """The time the last input became public, including any revisions."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid", validate_assignment=True)
+    last_updated: AwareDatetime = Field(...)
+
+
+class PeerSnapshot(BaseModel):
+    """An archived target and its contemporaneous peer membership."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, frozen=True)
+    ticker: str = Field(min_length=1)
+    archive_id: str = Field(min_length=1)
+    available_at: AwareDatetime
+    members: tuple[ArchivedMetrics, ...] = Field(min_length=2)
+
+    def peer_data(self) -> dict[str, ArchivedMetrics]:
+        peers = {}
+        for member in self.members:
+            symbol = member.ticker.strip().upper()
+            if not symbol or symbol in peers:
+                raise ValueError("Blank or duplicate member in archived peer set")
+            if member.last_updated > self.available_at:
+                raise ValueError(f"{symbol} input postdates the archived snapshot")
+            peers[symbol] = member
+        if self.ticker.upper() not in peers:
+            raise ValueError(f"{self.ticker} is missing from its archived peer set")
+        return peers
+
+
+class PriceWindow(BaseModel):
+    """Two observed prices on a consistent adjustment basis."""
+
+    model_config = ConfigDict(
+        allow_inf_nan=False, extra="forbid", str_strip_whitespace=True, frozen=True,
+    )
+    source_id: str = Field(min_length=1)
+    entry_at: AwareDatetime
+    exit_at: AwareDatetime
+    entry_price: float = Field(gt=0)
+    exit_price: float = Field(gt=0)
+
+
+def _utc(value: datetime) -> datetime:
+    if not isinstance(value, datetime) or pd.isna(value) or value.utcoffset() is None:
+        raise ValueError("Expected a timezone-aware timestamp")
+    return value.astimezone(timezone.utc)
+
+
+def _validate_window(cutoff: datetime, entry: datetime, exit_: datetime) -> None:
+    if not cutoff < entry < exit_ <= datetime.now(timezone.utc):
+        raise ValueError("Require score_date < entry_at < exit_at <= now")
 
 
 class Backtester:
-    """
-    Backtests the scoring system against historical returns.
-    
-    Key metrics:
-    - Correlation between score and forward returns
-    - Top quartile vs bottom quartile performance
-    - Hit rate (% of high scores that outperform)
-    """
-    
     def __init__(self):
-        self.engine = StockScoringEngine()
-        self.client = YahooFinanceClient()
-    
+        self.engine = StockScoringEngine(offline=True)
+
     def backtest_stocks(
         self,
-        tickers: List[str],
-        lookback_months: int = 12,
-        forward_months: int = 6
+        tickers: list[str],
+        *,
+        score_date: Optional[datetime] = None,
+        archive: Optional[Iterable[PeerSnapshot]] = None,
+        prices: Optional[Mapping[str, PriceWindow]] = None,
     ) -> pd.DataFrame:
-        """
-        Backtest scoring system on a list of stocks.
-        
-        Args:
-            tickers: List of stock symbols
-            lookback_months: How far back to score stocks
-            forward_months: How far forward to measure returns
-        
-        Returns:
-            DataFrame with scores and forward returns
-        """
-        results = []
-        
-        # Calculate date range
-        score_date = datetime.now() - timedelta(days=lookback_months * 30)
-        return_end_date = score_date + timedelta(days=forward_months * 30)
-        
-        logger.info(f"Backtesting {len(tickers)} stocks")
-        logger.info(f"Score date: {score_date.date()}")
-        logger.info(f"Return period: {score_date.date()} to {return_end_date.date()}")
-        
-        for ticker in tickers:
-            logger.info(f"Processing {ticker}...")
-            
-            try:
-                # Score the stock (using current data as proxy)
-                scoring_result = self.engine.score_stock(ticker)
-                
-                if not scoring_result:
-                    logger.warning(f"Failed to score {ticker}")
-                    continue
-                
-                # Calculate forward returns
-                forward_return = self._calculate_forward_return(
-                    ticker,
-                    score_date.strftime('%Y-%m-%d'),
-                    return_end_date.strftime('%Y-%m-%d')
-                )
-                
-                if forward_return is None:
-                    logger.warning(f"Failed to get returns for {ticker}")
-                    continue
-                
-                # Extract category scores
-                category_scores = {
-                    cat_name: cat_obj.score
-                    for cat_name, cat_obj in scoring_result.category_scores.items()
-                }
-                
-                result_row = {
-                    'ticker': ticker,
-                    'score_date': score_date,
-                    'final_score': scoring_result.final_score,
-                    'forward_return': forward_return,
-                    **{f'{cat}_score': score for cat, score in category_scores.items()}
-                }
-                
-                results.append(result_row)
-                
-                logger.info(
-                    f"  {ticker}: Score={scoring_result.final_score:.1f}, "
-                    f"Return={forward_return:.1%}"
-                )
-            
-            except Exception as e:
-                logger.error(f"Error processing {ticker}: {e}")
+        """Replay one complete cohort. Missing evidence invalidates the whole run."""
+        if archive is None or prices is None or score_date is None:
+            raise ValueError("Historical scoring requires an archive, score_date and prices")
+        cutoff = _utc(score_date)
+        symbols = [ticker.strip().upper() for ticker in tickers]
+        if not symbols or "" in symbols or len(set(symbols)) != len(symbols):
+            raise ValueError("Supply distinct, nonempty tickers")
+
+        # Select the latest eligible vintage without incorporating later restatements.
+        eligible = {symbol: {} for symbol in symbols}
+        for snapshot in archive:
+            symbol = snapshot.ticker.upper()
+            available = _utc(snapshot.available_at)
+            if symbol not in eligible or available > cutoff:
                 continue
-        
-        df = pd.DataFrame(results)
-        return df
-    
-    def _calculate_forward_return(
-        self,
-        ticker: str,
-        start_date: str,
-        end_date: str
-    ) -> float:
-        """
-        Calculate total return over a period.
-        
-        Returns:
-            Decimal return (e.g., 0.15 for 15% return)
-        """
-        try:
-            hist = self.client.get_historical_price_data(
-                ticker,
-                start_date,
-                end_date
-            )
-            
-            if hist.empty:
+            if available in eligible[symbol]:
+                raise ValueError(f"Ambiguous archive vintage for {symbol}")
+            eligible[symbol][available] = snapshot
+
+        results = []
+        for ticker in symbols:
+            vintages = eligible[ticker]
+            if not vintages or ticker not in prices:
+                raise ValueError(f"Missing eligible archive or prices for {ticker}")
+            available = max(vintages)
+            snapshot = vintages[available]
+            price = prices[ticker]
+            entry, exit_ = _utc(price.entry_at), _utc(price.exit_at)
+            _validate_window(cutoff, entry, exit_)
+            scoring = self.engine.score_snapshot(ticker, snapshot.peer_data())
+            # Live scoring can substitute neutral scores for wholly missing categories.
+            if any(not category.metric_scores for category in scoring.category_scores.values()):
+                raise ValueError(f"Insufficient archived category coverage for {ticker}")
+
+            results.append({
+                "ticker": ticker,
+                "score_date": cutoff,
+                "archive_id": snapshot.archive_id,
+                "available_at": available,
+                "price_source_id": price.source_id,
+                "entry_at": entry,
+                "exit_at": exit_,
+                "forward_return": price.exit_price / price.entry_price - 1,
+                "final_score": scoring.final_score,
+                **{f"{name}_score": category.score
+                   for name, category in scoring.category_scores.items()},
+            })
+
+        frame = pd.DataFrame(results)
+        self._validate_results(frame)
+        return frame
+
+    @staticmethod
+    def _validate_results(frame: pd.DataFrame) -> None:
+        """Reject legacy current-score proxies and mixed or invalid time windows."""
+        required = {
+            "ticker", "archive_id", "available_at", "score_date", "price_source_id",
+            "entry_at", "exit_at", "forward_return", "final_score",
+        }
+        if frame.empty or not required.issubset(frame) or frame[list(required)].isna().any().any():
+            raise ValueError("Results require archive provenance and dated price windows")
+        for name in ("ticker", "archive_id", "price_source_id"):
+            if not all(isinstance(val, str) and val.strip() for val in frame[name]):
+                raise ValueError(f"Missing {name}")
+        if frame.ticker.str.strip().str.upper().duplicated().any():
+            raise ValueError("Duplicate ticker in results")
+        dates = ["score_date", "entry_at", "exit_at"]
+        if any(frame[name].nunique() != 1 for name in dates):
+            raise ValueError("All tickers must share one score date and price window")
+        cutoff, entry, exit_ = (_utc(frame[name].iloc[0]) for name in dates)
+        _validate_window(cutoff, entry, exit_)
+        if any(_utc(at) > cutoff for at in frame.available_at):
+            raise ValueError("Archive postdates the score date")
+        if not frame.final_score.between(0, 100).all() or not all(map(isfinite, frame.forward_return)):
+            raise ValueError("Invalid scores or returns")
+
+    def analyze_results(self, backtest_df: pd.DataFrame) -> dict:
+        """Describe an archived cohort. Correlations require variation in both series."""
+        self._validate_results(backtest_df)
+        returns = backtest_df.forward_return
+        scores = backtest_df.final_score
+
+        def correlation(values):
+            if values.nunique() < 2 or returns.nunique() < 2:
                 return None
-            
-            start_price = hist['Close'].iloc[0]
-            end_price = hist['Close'].iloc[-1]
-            
-            total_return = (end_price - start_price) / start_price
-            
-            return total_return
-        
-        except Exception as e:
-            logger.error(f"Error calculating return for {ticker}: {e}")
-            return None
-    
-    def analyze_results(self, backtest_df: pd.DataFrame) -> Dict:
-        """
-        Analyze backtest results.
-        
-        Returns:
-            Dict with analysis metrics
-        """
-        if backtest_df.empty:
-            logger.error("Empty backtest results")
-            return {}
-        
-        analysis = {}
-        
-        # Overall correlation
-        correlation = backtest_df['final_score'].corr(backtest_df['forward_return'])
-        analysis['score_return_correlation'] = correlation
-        
-        # Quartile analysis
-        q75 = backtest_df['final_score'].quantile(0.75)
-        q25 = backtest_df['final_score'].quantile(0.25)
-        
-        top_quartile = backtest_df[backtest_df['final_score'] >= q75]
-        bottom_quartile = backtest_df[backtest_df['final_score'] <= q25]
-        
-        analysis['top_quartile_avg_return'] = top_quartile['forward_return'].mean()
-        analysis['bottom_quartile_avg_return'] = bottom_quartile['forward_return'].mean()
-        analysis['top_vs_bottom_spread'] = (
-            analysis['top_quartile_avg_return'] - 
-            analysis['bottom_quartile_avg_return']
-        )
-        
-        # Hit rate
-        high_score = backtest_df[backtest_df['final_score'] >= 65]
-        if len(high_score) > 0:
-            hit_rate = (high_score['forward_return'] > 0).mean()
-            analysis['high_score_hit_rate'] = hit_rate
-        else:
-            analysis['high_score_hit_rate'] = None
-        
-        # Category correlations
-        category_cols = [col for col in backtest_df.columns if col.endswith('_score')]
-        category_correlations = {}
-        
-        for col in category_cols:
-            cat_name = col.replace('_score', '')
-            corr = backtest_df[col].corr(backtest_df['forward_return'])
-            category_correlations[cat_name] = corr
-        
-        analysis['category_correlations'] = category_correlations
-        
-        # Most predictive category
-        if category_correlations:
-            best_cat = max(category_correlations.items(), key=lambda x: abs(x[1]))
-            analysis['most_predictive_category'] = best_cat[0]
-            analysis['most_predictive_correlation'] = best_cat[1]
-        
-        return analysis
-    
+            return values.corr(returns)
+
+        high = returns[scores >= 65]
+        top = returns[scores >= scores.quantile(.75)].mean()
+        bottom = returns[scores <= scores.quantile(.25)].mean()
+        return {
+            "score_return_correlation": correlation(scores),
+            "top_quartile_avg_return": top,
+            "bottom_quartile_avg_return": bottom,
+            "top_vs_bottom_spread": top - bottom,
+            "high_score_hit_rate": (high > 0).mean() if len(high) else None,
+            "category_correlations": {
+                name: correlation(backtest_df[f"{name}_score"])
+                for name in CATEGORY_WEIGHTS if f"{name}_score" in backtest_df
+            },
+        }
+
     def generate_report(self, backtest_df: pd.DataFrame) -> str:
-        """Generate a human-readable backtest report."""
-        
+        """Summarize a single window without claiming predictive performance."""
         analysis = self.analyze_results(backtest_df)
-        
-        if not analysis:
-            return "No analysis results available"
-        
-        report = []
-        report.append("=" * 70)
-        report.append("BACKTEST REPORT")
-        report.append("=" * 70)
-        report.append(f"Stocks analyzed: {len(backtest_df)}")
-        report.append("")
-        
-        report.append("OVERALL PERFORMANCE")
-        report.append("-" * 70)
-        report.append(
-            f"Correlation (Score vs Returns): "
-            f"{analysis['score_return_correlation']:.3f}"
-        )
-        
-        report.append("")
-        report.append("QUARTILE ANALYSIS")
-        report.append("-" * 70)
-        report.append(
-            f"Top quartile avg return:    "
-            f"{analysis['top_quartile_avg_return']:.2%}"
-        )
-        report.append(
-            f"Bottom quartile avg return: "
-            f"{analysis['bottom_quartile_avg_return']:.2%}"
-        )
-        
-        if analysis.get('high_score_hit_rate'):
-            report.append("")
-            report.append("HIT RATE")
-            report.append("-" * 70)
+        row = backtest_df.iloc[0]
+        report = [
+            "Archived peer snapshots · descriptive replay only",
+            f"Cutoff {row.score_date.isoformat()}",
+            f"Price window {row.entry_at.isoformat()} to {row.exit_at.isoformat()}",
+            f"Stocks analyzed: {len(backtest_df)}",
+        ]
+        corr = analysis["score_return_correlation"]
+        if corr is not None:
+            report.append(f"Score vs return correlation: {corr:.3f}")
+        if len(backtest_df) >= 4 and backtest_df.final_score.nunique() >= 4:
+            report.extend([
+                f"Top quartile avg return: {analysis['top_quartile_avg_return']:.2%}",
+                f"Bottom quartile avg return: {analysis['bottom_quartile_avg_return']:.2%}",
+            ])
+        if analysis["high_score_hit_rate"] is not None:
             report.append(
-                f"High-score stocks (≥65) with positive returns: "
-                f"{analysis['high_score_hit_rate']:.1%}"
+                f"Scores ≥65 with positive returns: {analysis['high_score_hit_rate']:.1%}"
             )
-        
-        report_text = "\n".join(report)
-        return report_text
-
-
-# Testing
-if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(levelname)s - %(message)s'
-    )
-    
-    backtester = Backtester()
-    
-    print("\n" + "="*70)
-    print("BACKTESTER TEST")
-    print("="*70)
-    
-    # Small test
-    test_stocks = ['AAPL', 'MSFT', 'GOOGL']
-    
-    print(f"\nBacktesting {len(test_stocks)} stocks...")
-    print("(This will take a few minutes...)\n")
-    
-    results = backtester.backtest_stocks(
-        test_stocks,
-        lookback_months=12,
-        forward_months=6
-    )
-    
-    if not results.empty:
-        report = backtester.generate_report(results)
-        print("\n" + report)
-        
-        print("\n" + "="*70)
-        print("✅ BACKTESTER WORKING!")
-        print("="*70)
-    else:
-        print("No results")
+        return "\n".join(report)

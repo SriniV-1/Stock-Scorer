@@ -23,6 +23,10 @@ group*, then aggregates bottom-up into a single, explainable number.
  └──────────┘   └───────────────┘   └──────────────┘   └───────────────┘
 ```
 
+**Scope.** This is a current screening tool. No point-in-time fundamentals
+archive or validated historical performance result ships with this project.
+Discard earlier backtest output that paired current scores with past prices.
+
 ## Scoring methodology
 
 **11 metrics → 4 categories → 1 score.**
@@ -76,23 +80,57 @@ Open <http://localhost:8000>, type a ticker (e.g. `AAPL`), and read the report.
 curl http://localhost:8000/api/score/NVDA
 ```
 
-```jsonc
-{
-  "ticker": "NVDA",
-  "final_score": 71.4,
-  "rating": "Good",
-  "action": "Buy candidate - monitor key metrics",
-  "categories": [
-    { "name": "profitability", "score": 96.0, "weight": 0.25, "contribution": 24.0,
-      "metrics": [ { "display_name": "ROE", "raw_value": 0.91, "percentile": 100, "score": 100 } ] }
-  ],
-  "warnings": ["Valuation elevated but supported by growth"],
-  "peer_count": 6
-}
-```
+The response includes the ticker, final score, categories, metric values and
+percentile ranks, adjustments, and peer count.
 
 Results are cached in-memory for one hour per ticker to avoid re-hitting the
-upstream data provider.
+upstream data provider. The API now uses a separate leaderboard cache
+(`data/universe_scores_v2.json`). Legacy scores reversed the lower-is-better
+metrics twice and omitted net margin. The shared scorer now keeps raw
+percentiles and applies direction once, in `MetricScorer`.
+
+## Offline historical replay
+
+The old relative-month interface has been retired. The backtester has no live
+client or peer lookup. It requires a dated cohort and explicit price observations.
+For an archive stored as a JSON array of snapshots and a JSON object of price
+windows keyed by uppercase ticker, use the following from Python.
+
+```python
+import json
+from datetime import datetime
+from pathlib import Path
+from src.backtesting.backtester import Backtester, PeerSnapshot, PriceWindow
+
+def replay(archive_path, prices_path, tickers, score_date: datetime):
+    snapshots = [PeerSnapshot(**s) for s in json.loads(Path(archive_path).read_text())]
+    prices = {t: PriceWindow(**p) for t, p in json.loads(Path(prices_path).read_text()).items()}
+    return Backtester().backtest_stocks(
+        tickers, score_date=score_date, archive=snapshots, prices=prices
+    )
+```
+
+- Each snapshot contains `ticker`, `archive_id`, `available_at` and `members`.
+  Include the target and its peers as they were known then. Each member is a
+  [StockMetrics](src/utils/models.py) record with an explicit `last_updated`
+  marking when its latest input became public, including revisions. A fiscal
+  period end alone is insufficient. Keep the filing references, market inputs
+  and membership history under the archive ID.
+- Use timezone-aware timestamps throughout. The latest snapshot available at
+  or before `score_date` wins. A later revision cannot change an earlier replay.
+  The run fails if any selected member postdates its snapshot, any selected
+  target lacks a scored category, or any requested ticker lacks evidence.
+- Supply `source_id`, `entry_at`, `exit_at`, `entry_price` and `exit_price` for
+  each ticker. Use the same two observed times for the entire cohort, both
+  strictly after the cutoff, with entry before exit and no future observations.
+  Return is exit price divided by entry price minus one. Use a consistent
+  adjustment basis and preserve delistings and corporate actions in the source.
+
+The caller must verify source dates, historical universe membership, prices
+and adjustment conventions. The code checks the supplied metadata and cannot
+authenticate it or correct survivorship bias. No transaction costs or execution
+model are included. The [regressions](tests/test_backtesting.py) use synthetic
+inputs solely to check behavior.
 
 ## Testing
 
@@ -100,7 +138,7 @@ The pure-math core (percentiles, direction handling, aggregation, weighting,
 interpretation) is covered by a fast, network-free suite:
 
 ```bash
-pytest -q                 # 22 tests
+python -m pytest -q       # offline scoring and historical replay
 pytest --cov=src          # with coverage
 ```
 
@@ -113,7 +151,7 @@ src/
   data/              yfinance client, peer manager, industry database
   scoring/           percentile → metric → category → adjustments → final
   scanning/          multi-ticker universe scanner
-  backtesting/       historical score-vs-return analysis
+  backtesting/       offline replay requiring archived inputs
   explanation/       natural-language report generation
   utils/             config (weights/metrics) + Pydantic models
 tests/               unit tests for the scoring pipeline

@@ -1,0 +1,22 @@
+name: Offline scoring tests
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  scoring:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install only the pinned math and test dependencies
+        run: |
+          grep -E '^(numpy|pandas|scipy|pydantic|pytest)==' requirements.txt > "$RUNNER_TEMP/offline.txt"
+          python -m pip install -r "$RUNNER_TEMP/offline.txt"
+      - name: Run offline scoring and replay regressions
+        run: python -m pytest -q tests/test_scoring.py tests/test_backtesting.py
