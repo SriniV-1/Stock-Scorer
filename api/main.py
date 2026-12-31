@@ -212,9 +212,9 @@ _SEED_TICKERS = [
 ]
 
 
-# Precomputed universe scores persist here so the leaderboard loads instantly
-# and survives restarts (no re-scoring the whole universe every boot).
-_UNIVERSE_FILE = Path(__file__).resolve().parent.parent / "data" / "universe_scores.json"
+# The original universe reversed lower-is-better ranks twice and omitted net margin.
+# Keep it isolated from scores produced by the corrected pipeline.
+_UNIVERSE_FILE = Path(__file__).resolve().parent.parent / "data" / "universe_scores_v2.json"
 
 
 def _load_universe() -> None:

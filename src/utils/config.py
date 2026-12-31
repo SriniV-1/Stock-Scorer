@@ -65,7 +65,7 @@ METRICS = {
                 'dsiplay_name': 'Operating Margin',
                 'description':'Operating profit / Revenue'
             },
-            'net margin':{
+            'net_margin':{
                 'weight':0.30,
                 'lower_is_better': False,
                 'display_name':'Net Margin',

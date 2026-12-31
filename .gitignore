@@ -16,3 +16,6 @@ __pycache__/
 
 # Environment variables
 .env
+
+# Runtime score cache
+data/universe_scores_v2.json
